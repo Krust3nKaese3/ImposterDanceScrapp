@@ -65,14 +65,14 @@ window.ImposterDance.registerMusicSource({
 
 `search(query)` liefert eine Liste. Jeder Eintrag hat `id` und `title` oder `name`, optional `seconds`. Dieselbe Objektform kommt wieder in `getClip`.
 
-`getClip(item, startSec, durationSec)` liefert den Ausschnitt, ab `startSec`, `durationSec` ist 10. Erlaubt sind:
+`getClip(item, startSec, durationSec)` liefert den Ausschnitt, ab `startSec`. `durationSec` ist die eingestellte Tanzdauer. Erlaubt sind:
 
 - ein `AudioBuffer`
-- ein `ArrayBuffer` oder `Uint8Array` mit PCM, 16-bit little-endian, mono, 16 kHz
-- `{ pcm: Int16Array, sampleRate }`
-- das fertige Paket von genau 160012 Bytes (Kopf `MULW`, ältere Pakete mit Kopf `IDN1` bleiben lesbar)
+- ein `ArrayBuffer` oder `Uint8Array` mit PCM, 16-bit little-endian, mono
+- `{ pcm: Int16Array oder Float32Array, sampleRate }` — `sampleRate` darf zum Beispiel 44100, 24000 oder 16000 sein
+- das fertige MULW-Paket in der Länge der aktuellen Tanzdauer und Abtastrate (Kopf `MULW`, ältere Pakete mit Kopf `IDN1` bleiben lesbar)
 
-Der Host macht daraus das 10-Sekunden-Paket, verteilt es und spielt es synchron. Die MP3-Dateiauswahl ist die erste Quelle (`id: local-mp3`) und läuft über dieselbe Funktion. Sind mehrere Quellen registriert, wählt der Host sie in der Leiste. Quellen mit Suche bekommen ein Suchfeld. Die Dateiquelle behält die MP3-Auswahl. Liegt `audio.cut` auf der Bridge, schneidet der Host die gewählte Datei dort.
+Der Host resampled bei Bedarf auf 16 kHz (Legacy) bzw. 24 kHz, schneidet die Tanzdauer und baut das MULW-Paket. Fehler der Quelle mit deutscher `message` zeigt der Host an und bleibt nicht im Ladezustand. Die MP3-Dateiauswahl ist die erste Quelle (`id: local-mp3`) und läuft über dieselbe Funktion. Sind mehrere Quellen registriert, wählt der Host sie in der Leiste. Quellen mit Suche bekommen ein Suchfeld. Die Dateiquelle behält die MP3-Auswahl. Liegt `audio.cut` auf der Bridge, schneidet der Host die gewählte Datei dort.
 
 ## Fallback ohne Container
 

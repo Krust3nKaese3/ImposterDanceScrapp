@@ -44,6 +44,9 @@
     progress: {},
     binarySent: [],
     nextClip: null,
+    incomingClip: null,
+    readySent: '',
+    netReady: false,
     clock: L.createClock(),
     offset: 0,
     playSource: null,
@@ -89,6 +92,10 @@
 
   function hostDevice() {
     return state.selfDevice || 'local';
+  }
+
+  function lobbyReady() {
+    return state.seated.length >= L.MIN_PLAYERS && state.seated.every((player) => state.claims[player.id]);
   }
 
   function bindDevice(id) {
@@ -210,7 +217,7 @@
       ${suggest}
       ${isGuest() ? '' : create}
       <div class="roster">${chips}</div>
-      ${isGuest() ? '<p class="hint">Der Host startet die Runde.</p>' : `<button type="button" class="btn" data-act="to-library" ${state.seated.length < L.MIN_PLAYERS ? 'disabled' : ''}>Musik wählen</button>`}
+      ${isGuest() ? '<p class="hint">Der Host startet die Runde.</p>' : `<button type="button" class="btn" data-act="to-library" ${lobbyReady() ? '' : 'disabled'}>Musik wählen</button>`}
       <p class="hint">Ab ${L.MIN_PLAYERS} Personen. Jede hört über das eigene Handy und eigene Kopfhörer. Der Host bleibt auf Android. iOS kommt als Browser-Gast dazu.</p>
     </div>`;
   }
@@ -319,9 +326,22 @@
   }
 
   function readyHtml() {
+    const mineReady = Boolean(state.myPid && state.match.ready[state.myPid]);
+    const needReady = Boolean(state.clipBytes && state.myPid && !state.audioOn && !mineReady);
+    const waitHint = !state.myPid
+      ? '<p class="hint">Wähle in der Lobby, wer du bist. Ohne Namen bleibt die Runde stehen.</p>'
+      : '';
+    const readyBtn = needReady
+      ? '<button type="button" class="btn" data-act="unlock">Bereit</button>'
+      : '';
+    const spin = mineReady || !needReady
+      ? '<div class="wait" aria-live="polite"><span class="spin" aria-hidden="true"></span></div>'
+      : '<p class="hint">Tippe Bereit, damit der Ton starten darf. Kopfhörer aufsetzen.</p>';
     return `${header()}<div class="stack">${banners()}
       <div class="roster">${loadCards()}</div>
-      <div class="wait" aria-live="polite"><span class="spin" aria-hidden="true"></span></div>
+      ${waitHint}
+      ${readyBtn}
+      ${spin}
     </div>`;
   }
 
@@ -371,8 +391,9 @@
     const me = state.match.players.find((player) => player.id === state.myPid);
     if (!me) {
       return `${header()}<div class="stack">${banners()}
-        <h2>Wer ist der Imposter?</h2>
-        <p class="hint">Dieses Handy hat in der Lobby niemanden gewählt.</p>
+        <h2>Wer bist du?</h2>
+        <p class="hint">Dieses Handy hat noch niemanden gewählt. Tippe deinen Namen, sonst bleibt die Abstimmung stehen.</p>
+        ${namePicker()}
       </div>`;
     }
     const done = Boolean(vote.ballots[me.id] || state.myBallot);
@@ -577,6 +598,7 @@
       const mp = mpApi();
       if (mp && mp.send) mp.send({ t: 'seat', pid: String(found.id), name: found.name, tag: found.tag || '' });
       state.info = '';
+      bindClip();
       render();
       return;
     }
@@ -605,6 +627,7 @@
     state.claims[pid] = device;
     state.myPid = pid;
     state.error = '';
+    bindClip();
     publish();
     render();
   }
@@ -787,7 +810,11 @@
     const source = S.get(track.sourceId || 'local-mp3');
     if (!source) throw new Error('Die Musikquelle fehlt.');
     const produced = await source.getClip(track.item, startSeconds(track, rng), danceSeconds());
-    return S.toClipBytes(produced, A, danceSeconds(), clipRate());
+    const bytes = S.toClipBytes(produced, A, danceSeconds(), clipRate());
+    if (!bytes || bytes.length !== A.clipBytesFor(danceSeconds(), clipRate())) {
+      throw new Error('Der Ausschnitt hat die falsche Länge.');
+    }
+    return bytes;
   }
 
   async function cutPair(rng) {
@@ -806,6 +833,11 @@
       render();
       return;
     }
+    if (!state.seated.every((player) => state.claims[player.id])) {
+      state.error = 'Jede Person muss auf ihrem Handy den eigenen Namen wählen.';
+      render();
+      return;
+    }
     state.busy = true;
     state.playBusy = true;
     state.error = '';
@@ -819,6 +851,7 @@
       if (state.myPid) state.claims[state.myPid] = hostDevice();
       const pair = await cutPair(Math.random);
       state.localPair = pair;
+      state.readySent = '';
       state.myBallot = '';
       state.screen = 'ready';
       state.match.phase = 'deal';
@@ -880,8 +913,12 @@
     const to = state.claims[player.id];
     if (!mp || !to) return;
     if (typeof mp.sendBinary === 'function') {
-      await sendBinaryClip(mp, to, pair.imposter, pair.clipId);
-      return;
+      try {
+        await sendBinaryClip(mp, to, pair.imposter, pair.clipId);
+        return;
+      } catch (error) {
+        /* ältere Gegenstelle oder Abbruch: JSON-Stücke */
+      }
     }
     const parts = A.splitClip(pair.imposter, pair.clipId);
     for (let i = 0; i < parts.length; i += 1) await mp.send(parts[i], { to: to });
@@ -899,12 +936,16 @@
     const targets = remoteTargets();
     if (!mp || !targets.length) return;
     if (typeof mp.sendBinary === 'function') {
-      for (let i = 0; i < targets.length; i += 1) {
-        const player = targets[i];
-        const bytes = player.id === state.match.imposterId ? pair.imposter : pair.song;
-        await sendBinaryClip(mp, state.claims[player.id], bytes, pair.clipId);
+      try {
+        for (let i = 0; i < targets.length; i += 1) {
+          const player = targets[i];
+          const bytes = player.id === state.match.imposterId ? pair.imposter : pair.song;
+          await sendBinaryClip(mp, state.claims[player.id], bytes, pair.clipId);
+        }
+        return;
+      } catch (error) {
+        /* Fallback auf JSON-Stücke, gleiche Länge, gleiche Reihenfolge. */
       }
-      return;
     }
     const jobs = [];
     targets.forEach((player) => {
@@ -957,19 +998,33 @@
   function acceptClip(id, bytes) {
     const parsed = A.parseClip(bytes);
     if (!parsed) return;
-    if (id === state.match.clipId) {
-      state.clip = parsed;
-      state.clipBytes = bytes;
-    } else state.nextClip = { id: id, parsed: parsed };
-    if (state.myPid) noteProgress(state.myPid, { id: id, received: 1, total: 1 });
-    const ctx = audioContext();
-    if (ctx && ctx.resume) ctx.resume().catch(() => {});
-    state.audioOn = true;
-    tellReady();
+    state.incomingClip = { id: String(id || ''), bytes: bytes, parsed: parsed };
+    bindClip();
+  }
+
+  function bindClip() {
+    const incoming = state.incomingClip;
+    if (!incoming) return;
+    const want = state.match.clipId || '';
+    if (want && incoming.id !== want) {
+      state.nextClip = { id: incoming.id, parsed: incoming.parsed, bytes: incoming.bytes };
+      return;
+    }
+    if (!want && !(isHost() && !isGuest())) return;
+    state.clip = incoming.parsed;
+    state.clipBytes = incoming.bytes;
+    if (state.myPid) noteProgress(state.myPid, { id: incoming.id, received: 1, total: 1 });
+    if (state.audioOn) tellReady();
+    else render();
   }
 
   function tellReady() {
-    if (!state.clip || !state.myPid) return;
+    if (!state.clip || !state.clipBytes || !state.myPid || !state.audioOn) return;
+    if (state.match.clipId && state.incomingClip && state.incomingClip.id !== state.match.clipId) return;
+    const clipId = state.match.clipId || (state.incomingClip && state.incomingClip.id) || '';
+    if (state.myPid && state.match.ready && state.match.ready[state.myPid] && state.readySent === clipId) return;
+    if (state.readySent && state.readySent === clipId && !(isHost() && !isGuest())) return;
+    state.readySent = clipId;
     if (isHost() && !isGuest()) {
       L.markReady(state.match, state.myPid);
       publish();
@@ -1135,7 +1190,7 @@
       state.nextPrepared = {
         id: 'c' + (round + 1),
         song: song,
-        imposter: A.imposterFromAnnouncement(announcementBytes())
+        imposter: A.imposterFromAnnouncement(announcementBytes(), danceSeconds(), clipRate())
       };
     }).catch(() => {
       state.info = 'Der nächste Schnipsel wird beim Start der Runde geschnitten.';
@@ -1179,7 +1234,7 @@
   }
 
   function publish() {
-    if (!(isHost() && !isGuest())) return;
+    if (state.role !== 'host') return;
     const mp = mpApi();
     if (!mp || !mp.broadcast) return;
     const view = L.publicView(state.match, '');
@@ -1210,13 +1265,26 @@
       (view.ballots || []).forEach((id) => { match.vote.ballots[id] = 'hidden'; });
       (view.claimed || []).forEach((id) => { match.vote.claimed[id] = true; });
     }
+    const previousClip = state.match && state.match.clipId;
     state.match = match;
     if (Array.isArray(view.seated)) state.seated = view.seated;
     if (view.claims && typeof view.claims === 'object') state.claims = view.claims;
     if (view.progress && typeof view.progress === 'object') state.progress = view.progress;
     if (view.danceSeconds != null) state.danceSeconds = A.secondsOf(view.danceSeconds);
     if (typeof view.legacyAudio === 'boolean') state.legacyAudio = view.legacyAudio;
+    if (previousClip && match.clipId && previousClip !== match.clipId) {
+      state.readySent = '';
+      if (state.nextClip && state.nextClip.id === match.clipId && state.nextClip.bytes) {
+        state.incomingClip = { id: state.nextClip.id, bytes: state.nextClip.bytes, parsed: state.nextClip.parsed };
+        state.nextClip = null;
+      }
+      if (!state.incomingClip || state.incomingClip.id !== match.clipId) {
+        state.clip = null;
+        state.clipBytes = null;
+      }
+    }
     adoptIdentity();
+    bindClip();
     const voted = Array.isArray(view.ballots) ? view.ballots : [];
     if (state.myPid && voted.indexOf(state.myPid) < 0) state.myBallot = '';
     state.screen = view.screen || phaseScreen(view.phase);
@@ -1235,6 +1303,7 @@
     const data = message && message.data ? message.data : message;
     if (!data || typeof data !== 'object') return;
     if (data.t === 'state') {
+      if (state.role === 'host') return;
       applyState(data);
       return;
     }
@@ -1243,7 +1312,7 @@
       if (done) acceptClip(data.id, done);
       return;
     }
-    if (data.t === 'sync' && data.phase === 'q' && isHost() && !isGuest()) {
+    if (data.t === 'sync' && data.phase === 'q' && state.role === 'host') {
       const mp = mpApi();
       const from = message && message.from;
       if (mp && from) mp.send({ t: 'sync', phase: 'a', t1: data.t1, t2: Date.now(), t3: Date.now() }, { to: from });
@@ -1257,22 +1326,24 @@
       state.offset = L.clockOffset(state.clock);
       return;
     }
-    if (data.t === 'hear' && isHost()) {
+    if (data.t === 'hear' && state.role === 'host') {
       state.claims[data.pid] = message.from || data.device || '';
       publish();
       return;
     }
-    if (data.t === 'seat' && isHost() && !isGuest()) {
+    if (data.t === 'seat' && state.role === 'host') {
       claimGuest(data.pid, message.from || '', { name: data.name, tag: data.tag });
       return;
     }
-    if (data.t === 'prog' && isHost()) {
+    if (data.t === 'prog' && state.role === 'host') {
       state.progress[data.pid] = { id: data.id, received: Number(data.received) || 0, total: Number(data.total) || 0 };
       render();
       return;
     }
-    if (data.t === 'ready' && isHost()) {
-      if (data.id === state.match.clipId) L.markReady(state.match, data.pid);
+    if (data.t === 'ready' && state.role === 'host') {
+      if (data.id !== state.match.clipId) return;
+      if (data.pid && state.match.ready && state.match.ready[data.pid]) return;
+      L.markReady(state.match, data.pid);
       publish();
       render();
       maybeStart();
@@ -1285,7 +1356,9 @@
       render();
       return;
     }
-    if (data.t === 'vote' && isHost()) {
+    if (data.t === 'vote' && state.role === 'host') {
+      const from = message && message.from;
+      if (data.pid && from && state.claims[data.pid] && state.claims[data.pid] !== from) return;
       if (data.step === 'claim') onClaim(data.pid, false);
       if (data.step === 'back') onBack(data.pid);
       if (data.step === 'cast') onSuspect(data.suspect, data.pid);
@@ -1335,7 +1408,8 @@
     mp.onPlayersChanged((roster) => {
       if (roster && roster.roomCode) state.roomCode = roster.roomCode;
       if (roster && roster.selfId) bindDevice(roster.selfId);
-      if (isHost() && !isGuest()) {
+      if (state.role === 'host') {
+        dropGonePlayers(roster);
         publish();
         render();
       }
@@ -1355,7 +1429,39 @@
       state.role = 'guest';
       state.guestHint = true;
     }
+    if (!isGuest()) {
+      try { await ensureHost(); } catch (error) { state.error = errorText(error); }
+    }
+    state.netReady = true;
     if (state.role === 'guest') syncLoop();
+  }
+
+  function dropGonePlayers(roster) {
+    const live = {};
+    ((roster && roster.players) || []).forEach((player) => {
+      if (player && player.id) live[player.id] = player;
+    });
+    let changed = false;
+    Object.keys(state.claims).forEach((pid) => {
+      const device = state.claims[pid];
+      if (!device || device === hostDevice() || device === 'local') return;
+      if (live[device]) return;
+      delete state.claims[pid];
+      changed = true;
+      if (state.match.phase === 'deal' || state.match.phase === 'ready') {
+        if (!state.match.ready[pid]) kickLoading(pid);
+      } else if (state.match.phase === 'vote' && state.match.vote && !state.match.vote.ballots[pid]) {
+        const others = state.match.players.filter((player) => player.id !== pid);
+        if (others.length) {
+          L.claim(state.match, pid);
+          L.cast(state.match, pid, others[0].id);
+        }
+      }
+    });
+    if (changed && state.match.phase === 'vote' && !L.pendingVoters(state.match).length) {
+      L.resolve(state.match);
+      if (state.match.phase === 'reveal') state.screen = 'reveal';
+    }
   }
 
   function syncLoop() {
@@ -1388,8 +1494,9 @@
     }
     if (state.clip && state.myPid) tellReady();
     const mp = mpApi();
-    if (mp && state.myPid) mp.send({ t: 'hear', pid: state.myPid });
-    state.claims[state.myPid] = state.selfDevice || 'local';
+    if (mp && state.myPid && isGuest()) mp.send({ t: 'hear', pid: state.myPid });
+    if (state.myPid) state.claims[state.myPid] = state.selfDevice || 'local';
+    bindClip();
   }
 
   function chooseHear(id) {
@@ -1400,6 +1507,7 @@
     if (state.clipBytes) noteProgress(id, { id: state.match.clipId, received: 1, total: 1 });
     else if (state.selfProgress) noteProgress(id, state.selfProgress);
     deliverLocal();
+    bindClip();
     render();
   }
 
@@ -1450,7 +1558,16 @@
     if (act === 'new-person') { state.creating = true; render(); }
     if (act === 'cancel-person') { state.creating = false; render(); }
     if (act === 'save-person') addPerson(($('draft-name') || {}).value, ($('draft-tag') || {}).value);
-    if (act === 'to-library') { state.screen = 'library'; render(); refreshSongHistory(); }
+    if (act === 'to-library') {
+      if (!lobbyReady()) {
+        state.error = 'Jede Person braucht ein Handy und muss den eigenen Namen wählen.';
+        render();
+        return;
+      }
+      state.screen = 'library';
+      render();
+      refreshSongHistory();
+    }
     if (act === 'back-lobby') { cancelFilePick(); state.screen = 'lobby'; postShell('index'); render(); }
     if (act === 'abort') abortGame();
     if (act === 'force-song') forceNextSong();
@@ -1770,6 +1887,9 @@
     bootNet().then(() => {
       adoptIdentity();
       if (state.role === 'host') publish();
+      render();
+    }).catch((error) => {
+      state.error = errorText(error);
       render();
     });
     if (pick) { /* Dateiinput liegt im Library-Screen. */ }

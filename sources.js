@@ -182,10 +182,36 @@
     return out;
   }
 
+  function asPcmSamples(samples, audio) {
+    if (!samples || !samples.length) return null;
+    if (typeof Int16Array !== 'undefined' && samples instanceof Int16Array) return samples;
+    if (typeof Float32Array !== 'undefined' && samples instanceof Float32Array) {
+      return audio.floatChannelToInt16(samples);
+    }
+    if (typeof samples[0] === 'number') {
+      let peak = 0;
+      const limit = Math.min(samples.length, 64);
+      for (let i = 0; i < limit; i += 1) {
+        const v = Math.abs(samples[i]);
+        if (v > peak) peak = v;
+      }
+      if (peak <= 1.5) return audio.floatChannelToInt16(samples);
+      const out = new Int16Array(samples.length);
+      for (let i = 0; i < samples.length; i += 1) {
+        const v = Math.round(samples[i]);
+        out[i] = v < -32768 ? -32768 : v > 32767 ? 32767 : v;
+      }
+      return out;
+    }
+    return null;
+  }
+
   function pcmFromProduced(produced, audio) {
     if (produced && (produced.pcm || produced.samples)) {
-      const samples = produced.pcm || produced.samples;
-      return { samples: samples, rate: produced.sampleRate || produced.rate || audio.RATE };
+      const samples = asPcmSamples(produced.pcm || produced.samples, audio);
+      const rate = Number(produced.sampleRate || produced.rate || 0);
+      if (!samples || !(rate > 0)) return null;
+      return { samples: samples, rate: rate };
     }
     if (produced && typeof produced.getChannelData === 'function' && produced.sampleRate) {
       const channels = [];
@@ -204,9 +230,14 @@
   function toClipBytes(produced, audio, seconds, rate) {
     if (!audio || typeof audio.clipFromPcm !== 'function') throw new Error('Audio fehlt.');
     const bytes = asBytes(produced);
-    if (bytes && isPacket(bytes)) return bytes;
+    if (bytes && isPacket(bytes)) {
+      const want = typeof audio.clipBytesFor === 'function' ? audio.clipBytesFor(seconds, rate) : 0;
+      if (want && bytes.length !== want) throw new Error('Der Ausschnitt hat die falsche Länge.');
+      return bytes;
+    }
     const pcm = pcmFromProduced(produced, audio);
     if (!pcm || !pcm.samples) throw new Error('Der Ausschnitt ist kein Ton.');
+    if (!(pcm.rate > 0)) throw new Error('Die Abtastrate fehlt.');
     return audio.clipFromPcm(pcm.samples, pcm.rate, 0, seconds, rate);
   }
 
