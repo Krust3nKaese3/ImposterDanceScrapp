@@ -2,7 +2,10 @@
   "name": "imposter-dance-scrapp",
   "private": true,
   "scripts": {
-    "test": "node --test test/*.test.js",
+    "test": "node --test --test-force-exit test/*.test.js",
     "check": "node --check players.js && node --check announce.js && node --check audio.js && node --check logic.js && node --check sources.js && node --check history.js && node --check addons.js && node --check app.js"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
   }
 }

@@ -42,6 +42,9 @@ const packet = S.toClipBytes(produced, A);
 assert.strictEqual(packet.length, A.CLIP_BYTES);
 assert.ok(A.rms(A.parseClip(packet).samples) > 50);
 assert.strictEqual(S.toClipBytes(packet, A), packet);
+assert.throws(() => S.toClipBytes(packet.subarray(0, 100), A), /Länge|Ton/);
+const shortPacket = A.clipFromPcm(new Int16Array(A.RATE), A.RATE, 0, 10, A.LEGACY_RATE);
+assert.throws(() => S.toClipBytes(shortPacket, A, 10, A.RATE), /Länge/);
 
 const floats = new Float32Array(A.RATE);
 for (let i = 0; i < floats.length; i += 1) floats[i] = Math.sin(i / 30) * 0.2;
@@ -57,6 +60,25 @@ const raw = new ArrayBuffer(2000);
 const view = new DataView(raw);
 for (let i = 0; i < 1000; i += 1) view.setInt16(i * 2, 1000, true);
 assert.strictEqual(S.toClipBytes(raw, A).length, A.CLIP_BYTES);
+
+function youtubePcm(rate, seconds) {
+  const count = Math.round(rate * seconds);
+  const pcm = new Int16Array(count);
+  for (let i = 0; i < count; i += 1) pcm[i] = Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 5000);
+  return { pcm: pcm, sampleRate: rate };
+}
+const from441 = S.toClipBytes(youtubePcm(44100, 10), A, 10, A.LEGACY_RATE);
+assert.strictEqual(from441.length, A.clipBytesFor(10, A.LEGACY_RATE));
+assert.strictEqual(A.parseClip(from441).rate, 16000);
+assert.ok(A.rms(A.parseClip(from441).samples) > 50);
+const from24 = S.toClipBytes(youtubePcm(24000, 10), A, 10, A.LEGACY_RATE);
+assert.strictEqual(from24.length, 160012);
+assert.strictEqual(A.parseClip(from24).rate, 16000);
+const ytFloats = new Float32Array(44100 * 10);
+for (let i = 0; i < ytFloats.length; i += 1) ytFloats[i] = Math.sin((2 * Math.PI * 330 * i) / 44100) * 0.25;
+const fromFloat = S.toClipBytes({ pcm: ytFloats, sampleRate: 44100 }, A, 10, A.LEGACY_RATE);
+assert.strictEqual(fromFloat.length, 160012);
+assert.ok(A.rms(A.parseClip(fromFloat).samples) > 50);
 
 assert.strictEqual(S.versionAtLeast('1.0.0', '1.0.0'), true);
 assert.strictEqual(S.versionAtLeast('1.2.0', '1.0.0'), true);
